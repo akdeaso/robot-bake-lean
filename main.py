@@ -1,167 +1,107 @@
-"""Validator dan penyalin untuk entry gambar robot memanggang roti.
+"""Entry gambar: robot kecil mengimbangi sourdough miringnya.
 
-Artwork yang dikirim adalah robot dapur kecil berdebu tepung yang
-dengan bangga mengangkat nampan berisi sourdough miring parah ke kiri.
-Untuk mengimbangi, seluruh badan robot miring ke kanan pada sudut
-cerminnya sehingga keduanya membentuk huruf V, satu roda terangkat
-dari lantai. Bukti tepung menempel di pelaku: cetakan tangan tepung
-di celemek, olesan tepung di pipi dan di atas kepala. Judulnya:
-"It Leans Left, So I Lean Right."
-
-Modul ini tidak menggambar ulang apa pun. Tugasnya hanya memeriksa
-bahwa berkas ``entry.png`` di samping modul ini adalah PNG yang sah
-dan cukup kecil, lalu menyalinnya apa adanya ke direktori output
-secara atomik. Byte hasil salinan diverifikasi identik dengan sumber
-sebelum program menyatakan sukses.
+Rotinya miring ke kiri, robotnya miring ke kanan, satu roda
+terangkat, cetakan tangan tepung menempel di celemeknya.
+Program ini memeriksa PNG yang dikirim lalu menyalinnya utuh
+ke direktori keluaran harness.
 """
 
+import hashlib
 import os
 import struct
 import sys
 import zlib
 from pathlib import Path
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-MAX_FILE_BYTES = 1048576  # 1 MiB
-MAX_DIMENSION = 1024
-OUTPUT_FILENAME = "entry.png"
+SIGNATURE = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+LIMIT_BYTES = 1024 * 1024
+EXPECTED_SIDE = 1024
+NAME = "entry.png"
 
 
-class EntryError(Exception):
-    """Kesalahan validasi entry yang pesannya aman ditampilkan."""
+class BadEntry(RuntimeError):
+    """PNG tidak memenuhi gerbang kontes."""
 
 
-def parse_png(data):
-    """Periksa struktur PNG dan kembalikan pasangan (lebar, tinggi).
-
-    Pemeriksaan meliputi signature, batas ukuran berkas, dimensi pada
-    IHDR, keberadaan minimal satu chunk IDAT, serta perjalanan tabel
-    chunk sampai IEND tanpa byte sisa di belakangnya. Setiap chunk
-    juga diverifikasi CRC32-nya (dihitung atas tipe chunk diikuti
-    datanya) terhadap CRC yang tersimpan di berkas, sehingga kerusakan
-    byte sekecil apa pun di dalam chunk akan tertangkap, bukan hanya
-    kerusakan struktur luarnya.
-    """
-    if len(data) > MAX_FILE_BYTES:
-        raise EntryError(
-            f"entry.png terlalu besar: {len(data)} byte "
-            f"(maksimum {MAX_FILE_BYTES} byte)"
-        )
-    if len(data) < len(PNG_SIGNATURE) or not data.startswith(PNG_SIGNATURE):
-        raise EntryError("entry.png tidak diawali signature PNG yang benar")
-
-    offset = len(PNG_SIGNATURE)
-    width = None
-    height = None
-    seen_idat = False
-    first_chunk = True
-
-    while True:
-        # Setiap chunk minimal berisi panjang (4), tipe (4), CRC (4).
-        if offset + 12 > len(data):
-            raise EntryError("data PNG terpotong sebelum chunk berikutnya")
-        (chunk_length,) = struct.unpack_from(">I", data, offset)
-        chunk_type = data[offset + 4 : offset + 8]
-        chunk_start = offset + 8
-        chunk_end = chunk_start + chunk_length
-        if chunk_end + 4 > len(data):
-            raise EntryError(
-                f"chunk {chunk_type!r} melampaui akhir berkas PNG"
-            )
-        chunk_data = data[chunk_start:chunk_end]
-
-        # CRC tersimpan berada tepat setelah data chunk; nilai yang
-        # benar adalah CRC32 atas empat byte tipe diikuti data chunk.
-        (stored_crc,) = struct.unpack_from(">I", data, chunk_end)
-        computed_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
-        if computed_crc != stored_crc:
-            raise EntryError(
-                f"CRC chunk {chunk_type.decode('ascii', 'replace')} "
-                f"tidak cocok: tersimpan {stored_crc:#010x}, "
-                f"terhitung {computed_crc:#010x}"
-            )
-
-        if first_chunk and chunk_type != b"IHDR":
-            raise EntryError("chunk pertama PNG harus IHDR")
-        first_chunk = False
-
-        if chunk_type == b"IHDR":
-            if width is not None:
-                raise EntryError("PNG memiliki lebih dari satu chunk IHDR")
-            if chunk_length < 8:
-                raise EntryError("chunk IHDR terlalu pendek untuk dimensi")
-            width, height = struct.unpack_from(">II", chunk_data, 0)
-            for label, value in (("lebar", width), ("tinggi", height)):
-                if not 1 <= value <= MAX_DIMENSION:
-                    raise EntryError(
-                        f"{label} gambar {value} di luar rentang "
-                        f"1..{MAX_DIMENSION}"
-                    )
-        elif chunk_type == b"IDAT":
-            seen_idat = True
-        elif chunk_type == b"IEND":
-            offset = chunk_end + 4
+def read_chunks(blob):
+    """Hasilkan (tipe, data) tiap chunk sambil memeriksa CRC."""
+    if not blob.startswith(SIGNATURE):
+        raise BadEntry("signature PNG tidak ditemukan")
+    cursor = len(SIGNATURE)
+    while cursor < len(blob):
+        if cursor + 8 > len(blob):
+            raise BadEntry("kepala chunk terpotong")
+        length = struct.unpack_from(">I", blob, cursor)[0]
+        kind = blob[cursor + 4:cursor + 8]
+        start = cursor + 8
+        stop = start + length
+        if stop + 4 > len(blob):
+            raise BadEntry("isi chunk melampaui berkas")
+        payload = blob[start:stop]
+        stored = struct.unpack_from(">I", blob, stop)[0]
+        actual = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        if stored != actual:
+            raise BadEntry(f"CRC chunk {kind!r} rusak")
+        yield kind, payload
+        cursor = stop + 4
+        if kind == b"IEND":
             break
+    if cursor != len(blob):
+        raise BadEntry("byte liar setelah IEND")
 
-        offset = chunk_end + 4
 
-    if width is None or height is None:
-        raise EntryError("PNG tidak memiliki chunk IHDR")
-    if not seen_idat:
-        raise EntryError("PNG tidak memiliki chunk IDAT")
-    if offset != len(data):
-        raise EntryError(
-            f"ada {len(data) - offset} byte sisa setelah chunk IEND"
-        )
+def inspect(blob):
+    """Pastikan ukuran berkas, dimensi persegi, dan IDAT ada."""
+    if len(blob) > LIMIT_BYTES:
+        raise BadEntry(f"berkas {len(blob)} byte melewati 1 MiB")
+    width = height = None
+    saw_pixels = False
+    saw_end = False
+    for kind, payload in read_chunks(blob):
+        if kind == b"IHDR":
+            width, height = struct.unpack_from(">II", payload, 0)
+        elif kind == b"IDAT":
+            saw_pixels = True
+        elif kind == b"IEND":
+            saw_end = True
+    if width != EXPECTED_SIDE or height != EXPECTED_SIDE:
+        raise BadEntry(f"dimensi {width}x{height}, harus 1024x1024")
+    if not saw_pixels:
+        raise BadEntry("tidak ada data piksel IDAT")
+    if not saw_end:
+        raise BadEntry("tidak ada penutup IEND")
     return width, height
 
 
-def copy_entry(source_path, output_dir):
-    """Validasi entry lalu salin atomik ke direktori output.
-
-    Penulisan dilakukan ke berkas staging di direktori tujuan yang
-    sama, kemudian diganti namanya dengan ``os.replace`` supaya
-    pembaca tidak pernah melihat berkas setengah jadi. Setelah itu
-    byte hasil dibaca kembali dan dibandingkan dengan sumber.
-    """
-    try:
-        data = source_path.read_bytes()
-    except OSError as exc:
-        raise EntryError(f"tidak bisa membaca {source_path}: {exc}") from exc
-
-    width, height = parse_png(data)
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / OUTPUT_FILENAME
-    staging = output_dir / (OUTPUT_FILENAME + ".staging")
-    try:
-        staging.write_bytes(data)
-        os.replace(staging, destination)
-    except OSError as exc:
-        raise EntryError(f"tidak bisa menulis {destination}: {exc}") from exc
-
-    written = destination.read_bytes()
-    if written != data:
-        raise EntryError("byte hasil salinan berbeda dari entry.png sumber")
-    return destination, len(data), width, height
+def deliver(source, folder):
+    """Validasi, salin atomik, lalu cocokkan sidik jarinya."""
+    blob = source.read_bytes()
+    width, height = inspect(blob)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / NAME
+    temporary = folder / (NAME + ".tmp")
+    temporary.write_bytes(blob)
+    os.replace(temporary, target)
+    before = hashlib.sha256(blob).hexdigest()
+    after = hashlib.sha256(target.read_bytes()).hexdigest()
+    if before != after:
+        raise BadEntry("salinan berubah di tengah jalan")
+    return target, len(blob), width, height, before[:12]
 
 
-def main():
-    """Titik masuk program; kembalikan kode keluar proses."""
+def run():
+    """Jalankan penyalinan; 0 bila sukses, 1 bila ditolak."""
     here = Path(__file__).resolve().parent
-    source = here / OUTPUT_FILENAME
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    folder = Path(os.getenv("MAKEFUN_OUTPUT_DIR", "/output"))
     try:
-        destination, size, width, height = copy_entry(source, output_dir)
-    except EntryError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        target, size, width, height, digest = deliver(here / NAME, folder)
+    except (BadEntry, OSError) as problem:
+        print(f"gagal: {problem}", file=sys.stderr)
         return 1
-    print(
-        f"entry.png valid dan tersalin: {destination} "
-        f"({size} byte, {width}x{height})"
-    )
+    # Satu baris ringkas cukup untuk log harness.
+    print(f"{target} siap: {size} byte, {width}x{height}, sha {digest}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(run())
